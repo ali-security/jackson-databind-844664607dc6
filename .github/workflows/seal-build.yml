@@ -1,0 +1,70 @@
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector (space or comma separated); empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # Mirrors the upstream .travis.yml jdk matrix (openjdk8, openjdk11).
+        # Jackson 2.10+ needs JDK 8 to build; the pom cross-compiles to Java 7.
+        java_version: ['8', '11']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java_version }}
+          cache: maven
+      - name: Install Maven 3.8.8
+        shell: bash
+        run: |
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/3.8.8/binaries/apache-maven-3.8.8-bin.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/apache-maven-3.8.8/bin" >> "$GITHUB_PATH"
+      - name: Build and test
+        shell: bash
+        env:
+          FILTER: ${{ inputs.test-filter }}
+        run: |
+          if [ -n "$FILTER" ]; then
+            mvn -B -V -ntp clean verify -Dtest="${FILTER// /,}" -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false
+          else
+            mvn -B -V -ntp clean verify
+          fi
+      - name: Test summary and skipped tests
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          tot = fail = err = skip = 0
+          skipped = []
+          for f in glob.glob('target/surefire-reports/TEST-*.xml'):
+              r = ET.parse(f).getroot()
+              tot += int(r.get('tests', 0)); fail += int(r.get('failures', 0))
+              err += int(r.get('errors', 0)); skip += int(r.get('skipped', 0))
+              for tc in r.iter('testcase'):
+                  s = tc.find('skipped')
+                  if s is not None:
+                      skipped.append('SKIPPED: %s.%s: %s' % (tc.get('classname'), tc.get('name'), s.get('message') or 'no reason given by runner'))
+          for line in skipped:
+              print(line)
+          print('SUMMARY (JDK ${{ matrix.java_version }}): Tests run: %d, Passed: %d, Failures: %d, Errors: %d, Skipped: %d' % (tot, tot - fail - err - skip, fail, err, skip))
+          EOF
+      - name: Upload jar
+        if: matrix.java_version == '8'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jackson-databind-jar
+          path: target/jackson-databind-2.12.1.jar
+          if-no-files-found: error
